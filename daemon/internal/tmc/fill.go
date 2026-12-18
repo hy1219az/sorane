@@ -45,6 +45,15 @@ func fillStruct(tree map[int]any, st reflect.Value) error {
 	return nil
 }
 
+func isIntKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Int, reflect.Int8, reflect.Int16,
+		reflect.Int32, reflect.Int64:
+		return true
+	}
+	return false
+}
+
 func setValue(dst reflect.Value, val any) error {
 	switch dst.Kind() {
 	case reflect.Pointer:
@@ -127,14 +136,22 @@ func setValue(dst reflect.Value, val any) error {
 		dst.Set(slice)
 		return nil
 	case reflect.Map:
-		m, ok := val.(map[string]any)
-		if !ok {
-			return fmt.Errorf("want map, got %T", val)
-		}
-		out := reflect.MakeMapWithSize(dst.Type(), len(m))
-		for k, v := range m {
+		out := reflect.MakeMapWithSize(dst.Type(), 0)
+		put := func(k, v any) error {
 			kv := reflect.New(dst.Type().Key()).Elem()
-			if err := setValue(kv, k); err != nil {
+			// TMC decodes map keys as strings ("%v" of the
+			// decoded key); integer-keyed maps need the key
+			// parsed back. (This is what broke sync: the
+			// operationResponse's globalEvents.events is a
+			// map<i32, GlobalEvent> whose keys arrived as
+			// strings, and Fill died on the first one.)
+			if s, isStr := k.(string); isStr && isIntKind(dst.Type().Key().Kind()) {
+				n, err := strconv.ParseInt(s, 10, 64)
+				if err != nil {
+					return fmt.Errorf("map key %q: %w", s, err)
+				}
+				kv.SetInt(n)
+			} else if err := setValue(kv, k); err != nil {
 				return err
 			}
 			vv := reflect.New(dst.Type().Elem()).Elem()
@@ -142,6 +159,23 @@ func setValue(dst reflect.Value, val any) error {
 				return err
 			}
 			out.SetMapIndex(kv, vv)
+			return nil
+		}
+		switch m := val.(type) {
+		case map[string]any:
+			for k, v := range m {
+				if err := put(k, v); err != nil {
+					return err
+				}
+			}
+		case map[int]any:
+			for k, v := range m {
+				if err := put(int64(k), v); err != nil {
+					return err
+				}
+			}
+		default:
+			return fmt.Errorf("want map, got %T", val)
 		}
 		dst.Set(out)
 		return nil

@@ -229,6 +229,13 @@ func (g *Guard) Check(class Class, argsCanonical []byte, gateToken, approvalCont
 	if class == ClassRead {
 		return nil
 	}
+	// Personal is read-only (2026-12-19 decision): every write class
+	// (state-change / profile / send) is refused outright, before the
+	// identity check, so no dispatch path can reach a write for the
+	// personal account.
+	if g.Personal() {
+		return errors.New("guard: personal account is read-only; write operations are refused")
+	}
 	// State-change / profile / send: identity check (fail-closed).
 	if err := g.checkIdentity(); err != nil {
 		return err

@@ -21,12 +21,14 @@ import (
 	"linedaemon/internal/guard"
 	"linedaemon/internal/legy"
 	"linedaemon/internal/mcpserver"
+	"linedaemon/internal/media"
 	"linedaemon/internal/profile"
 	"linedaemon/internal/receive"
 	"linedaemon/internal/session"
 	"linedaemon/internal/store"
 	"linedaemon/internal/supervise"
 	"linedaemon/internal/talk"
+	"linedaemon/internal/wake"
 )
 
 type Config struct {
@@ -40,11 +42,37 @@ type Config struct {
 	Store         struct {
 		OCIConfig     string `json:"oci_config"`
 		OCIProfile    string `json:"oci_profile"`
+		Mode          string `json:"mode"` // "" (api key) | "instance_file"
+		InstanceDir   string `json:"instance_dir"`
+		Region        string `json:"region"`
 		Namespace     string `json:"namespace"`
 		Bucket        string `json:"bucket"`
 		RecordPrefix  string `json:"record_prefix"`   // data-area prefix for chat records
+		MediaPrefix   string `json:"media_prefix"`    // data-area prefix for media bodies
 		LifePrefix    string `json:"lifecycle_prefix"` // data-area prefix for S1 lifecycle events
 	} `json:"store"`
+	// Wake (design D5) sends the notify/v2 envelope to the
+	// Cloudflare Queue on each live talk event. Personal only;
+	// the producer token is read from Vault (CFSecretID) through
+	// the store identity and held in memory only.
+	Wake struct {
+		Enabled     bool   `json:"enabled"`
+		CFAccountID string `json:"cf_account_id"`
+		CFQueueID   string `json:"cf_queue_id"`
+		CFSecretID  string `json:"cf_secret_id"`
+	} `json:"wake"`
+}
+
+func storeConfig(cfg *Config) store.Config {
+	return store.Config{
+		OCIConfigPath: cfg.Store.OCIConfig,
+		OCIProfile:    cfg.Store.OCIProfile,
+		Mode:          cfg.Store.Mode,
+		InstanceDir:   cfg.Store.InstanceDir,
+		Region:        cfg.Store.Region,
+		Namespace:     cfg.Store.Namespace,
+		Bucket:        cfg.Store.Bucket,
+	}
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -115,12 +143,13 @@ func cmdServe(cfgPath string) error {
 		return fmt.Errorf("startup getProfile: %w", err)
 	}
 	ownMid := ownProfile.Mid
+	keys.SelfMid = ownMid
 	if cfg.ExpectedMid != "" && ownMid != cfg.ExpectedMid {
 		return fmt.Errorf("identity mismatch at startup: profile mid is not expected_mid")
 	}
 	fmt.Printf("linedaemon %s: identity ok mid=%s display=%q\n", cfg.Account, ownMid, ownProfile.DisplayName)
 
-	st, err := store.New(store.Config{OCIConfigPath: cfg.Store.OCIConfig, OCIProfile: cfg.Store.OCIProfile, Namespace: cfg.Store.Namespace, Bucket: cfg.Store.Bucket})
+	st, err := store.New(storeConfig(cfg))
 	if err != nil {
 		return err
 	}
@@ -146,6 +175,24 @@ func cmdServe(cfgPath string) error {
 	handler := &receive.Handler{
 		Store: st, Prefix: cfg.Store.RecordPrefix, Account: cfg.Account,
 		OwnMid: ownMid, Marker: marker, Rec: rec,
+		MediaPrefix: cfg.Store.MediaPrefix,
+		Decryptor:   keys,
+		Media:       &media.Fetcher{Sess: tc.Sess, Keys: keys},
+	}
+	if cfg.Wake.Enabled {
+		if cfg.Account != "personal" {
+			return fmt.Errorf("wake is defined for the personal account only")
+		}
+		secretID := cfg.Wake.CFSecretID
+		handler.Waker = wake.New(wake.Config{
+			AccountID: cfg.Wake.CFAccountID,
+			QueueID:   cfg.Wake.CFQueueID,
+			FetchSecret: func(ctx context.Context) (string, error) {
+				return st.SecretValue(ctx, secretID)
+			},
+		})
+		fmt.Printf("linedaemon %s: wake enabled (queue %s)\n",
+			cfg.Account, cfg.Wake.CFQueueID)
 	}
 	handler.StartFlusher(ctx)
 
@@ -170,11 +217,59 @@ func cmdServe(cfgPath string) error {
 		}
 	}()
 
+	// Chat snapshot: once at startup, then every 6 hours, so the
+	// chats index stays complete without polling per message.
+	go func() {
+		snap := func() {
+			r, err := tc.GetAllChatMids(ctx, true, true)
+			if err != nil {
+				return
+			}
+			var mids []string
+			mids = append(mids, r.MemberChatMids...)
+			mids = append(mids, r.InvitedChatMids...)
+			var raws []json.RawMessage
+			for i := 0; i < len(mids); i += 50 {
+				end := i + 50
+				if end > len(mids) {
+					end = len(mids)
+				}
+				cr, err := tc.GetChats(ctx, mids[i:end], true, false)
+				if err != nil || cr == nil {
+					continue
+				}
+				for _, ch := range cr.Chats {
+					b, err := json.Marshal(ch)
+					if err == nil {
+						raws = append(raws, json.RawMessage(b))
+					}
+				}
+			}
+			if n := handler.IngestChats(raws, "snapshot"); n > 0 {
+				rec.Emit(supervise.Event{Kind: "note", Account: cfg.Account,
+					Detail: map[string]any{"at": "chats_snapshot", "chats": n}})
+			}
+		}
+		snap()
+		t := time.NewTicker(6 * time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				snap()
+			}
+		}
+	}()
+
+	var lc *legy.Client
 	if cfg.Listen {
-	lc := &legy.Client{
+	lc = &legy.Client{
 		Sess: tc.Sess, Talk: tc, Handler: handler, Rec: rec, Account: cfg.Account,
 		OnConnClose: handler.OnConnDown, OnConnOpen: handler.OnConnUp,
 		}
+		handler.StatsExtra = lc.LegStats
 		go lc.Run(ctx)
 	}
 
@@ -183,6 +278,18 @@ func cmdServe(cfgPath string) error {
 		deps := &mcpserver.Deps{
 			Talk: tc, Keys: keys, Guard: gd, Account: cfg.Account,
 			OwnMid: ownMid, Verified: verified.Load,
+			Health: func() map[string]any {
+				h := map[string]any{
+					"account":          cfg.Account,
+					"own_mid":          ownMid,
+					"session_verified": verified.Load(),
+					"rpc_counts":       tc.RPCCounts(),
+				}
+				if lc != nil {
+					h["connection"] = lc.Health()
+				}
+				return h
+			},
 		}
 		httpSrv = &http.Server{Addr: cfg.MCPAddr, Handler: mcpserver.Handler(deps)}
 		go func() {
@@ -208,6 +315,13 @@ func cmdRPC(cfgPath string, args []string) error {
 	cfg, err := loadConfig(cfgPath)
 	if err != nil {
 		return err
+	}
+	// Personal is read-only (2026-12-19 decision): the find-and-add
+	// verification methods are write operations. Refuse them before
+	// the profile is opened.
+	if cfg.Account != "bot" && len(args) > 0 &&
+		(args[0] == "findAddById" || args[0] == "findAddByPhone") {
+		return fmt.Errorf("rpc %s refused: personal account is read-only", args[0])
 	}
 	_, tc, keys, err := buildStack(cfg)
 	if err != nil {
@@ -266,7 +380,7 @@ func cmdRPC(cfgPath string, args []string) error {
 			return err
 		}
 		keys.SelfMid = prof2.Mid
-		st, err := store.New(store.Config{OCIConfigPath: cfg.Store.OCIConfig, OCIProfile: cfg.Store.OCIProfile, Namespace: cfg.Store.Namespace, Bucket: cfg.Store.Bucket})
+		st, err := store.New(storeConfig(cfg))
 		if err != nil {
 			return err
 		}
@@ -313,7 +427,7 @@ func cmdStoreSelftest(cfgPath string) error {
 	if err != nil {
 		return err
 	}
-	st, err := store.New(store.Config{OCIConfigPath: cfg.Store.OCIConfig, OCIProfile: cfg.Store.OCIProfile, Namespace: cfg.Store.Namespace, Bucket: cfg.Store.Bucket})
+	st, err := store.New(storeConfig(cfg))
 	if err != nil {
 		return err
 	}
@@ -335,7 +449,7 @@ func cmdStoreList(cfgPath string, args []string) error {
 	if err != nil {
 		return err
 	}
-	st, err := store.New(store.Config{OCIConfigPath: cfg.Store.OCIConfig, OCIProfile: cfg.Store.OCIProfile, Namespace: cfg.Store.Namespace, Bucket: cfg.Store.Bucket})
+	st, err := store.New(storeConfig(cfg))
 	if err != nil {
 		return err
 	}
@@ -363,9 +477,53 @@ func cmdStoreList(cfgPath string, args []string) error {
 	return nil
 }
 
+// cmdWakeSelftest sends one test-marked envelope through the
+// production wake path (the forwarder's --test-wake equivalent)
+// and reports whether the Queue confirmed it. It does not touch
+// the LINE profile or the session.
+func cmdWakeSelftest(cfgPath string) error {
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	if !cfg.Wake.Enabled {
+		return fmt.Errorf("wake is not enabled in this config")
+	}
+	st, err := store.New(storeConfig(cfg))
+	if err != nil {
+		return err
+	}
+	secretID := cfg.Wake.CFSecretID
+	sender := wake.New(wake.Config{
+		AccountID: cfg.Wake.CFAccountID,
+		QueueID:   cfg.Wake.CFQueueID,
+		FetchSecret: func(ctx context.Context) (string, error) {
+			return st.SecretValue(ctx, secretID)
+		},
+	})
+	m := wake.Message{
+		MessageID:     "test-" + store.NewUUID(),
+		ChatMid:       "test",
+		ChatType:      "USER",
+		SenderMid:     "test",
+		ContentType:   "NONE",
+		CreatedTimeMs: time.Now().UnixMilli(),
+		Test:          true,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	if err := sender.Send(ctx, m); err != nil {
+		fmt.Printf("test wake unconfirmed id=line-personal-%s: %v\n",
+			m.MessageID, err)
+		return err
+	}
+	fmt.Printf("test wake confirmed id=line-personal-%s\n", m.MessageID)
+	return nil
+}
+
 func main() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: linedaemon <serve|rpc|store-selftest> <config.json> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: linedaemon <serve|rpc|store-selftest|wake-selftest> <config.json> [args...]")
 		os.Exit(2)
 	}
 	cmd, cfgPath := os.Args[1], os.Args[2]
@@ -379,6 +537,8 @@ func main() {
 		err = cmdRPC(cfgPath, os.Args[3:])
 	case cmd == "store-selftest":
 		err = cmdStoreSelftest(cfgPath)
+	case cmd == "wake-selftest":
+		err = cmdWakeSelftest(cfgPath)
 	case cmd == "store-list":
 		err = cmdStoreList(cfgPath, os.Args[3:])
 	case strings.HasPrefix(cmd, "store"):

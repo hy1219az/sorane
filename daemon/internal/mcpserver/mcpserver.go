@@ -25,6 +25,7 @@ type Deps struct {
 	Account  string
 	OwnMid   string
 	Verified func() bool // D2 session verification state
+	Health   func() map[string]any
 }
 
 type out map[string]any
@@ -110,6 +111,14 @@ func messageSummary(m *gen.Message) map[string]any {
 func Handler(d *Deps) http.Handler {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "linedaemon", Version: "0.1.0"}, nil)
 	g := d.Guard
+
+	mcp.AddTool(srv, &mcp.Tool{Name: "server_health", Description: "S6 health snapshot: connection state and age, last close reason, reconnect totals, init failures by stage, and per-method RPC counts."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in emptyIn) (*mcp.CallToolResult, out, error) {
+			if d.Health == nil {
+				return textResult(map[string]any{"available": false})
+			}
+			return textResult(d.Health())
+		})
 
 	mcp.AddTool(srv, &mcp.Tool{Name: "auth_status", Description: "Identity and session state of this daemon instance."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in emptyIn) (*mcp.CallToolResult, out, error) {
@@ -231,22 +240,13 @@ func Handler(d *Deps) http.Handler {
 			})
 	}
 
-	if g.Personal() {
-		mcp.AddTool(srv, &mcp.Tool{Name: "guard_prepare", Description: "Issue a one-time gate token bound to the exact send arguments (personal only)."},
-			func(ctx context.Context, req *mcp.CallToolRequest, in prepareIn) (*mcp.CallToolResult, out, error) {
-				canon, err := canonicalSendArgs(in.Tool, in.Args)
-				if err != nil {
-					return errResult(err)
-				}
-				tok, err := g.Prepare(canon)
-				if err != nil {
-					return errResult(err)
-				}
-				return textResult(map[string]any{"gate_token": tok, "expires_in_sec": 180})
-			})
-	}
-
-	mcp.AddTool(srv, &mcp.Tool{Name: "message_send", Description: "Send a text message. Personal: requires guard_prepare gate token and approval_context."},
+	// Personal is read-only (2026-12-19 decision): the write tools
+	// (message_send, line_api_call) are registered for the bot account
+	// only, and the send-gate tool (guard_prepare) is gone with them.
+	// The personal surface is reads only: server_health, auth_status,
+	// profile_get, chats_list, messages_recent, contacts_get.
+	if !g.Personal() {
+	mcp.AddTool(srv, &mcp.Tool{Name: "message_send", Description: "Send a text message (bot only; the personal account is read-only)."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in sendIn) (*mcp.CallToolResult, out, error) {
 			canon := canonicalOf(map[string]any{"to": in.To, "text": in.Text})
 			if err := g.Check(guard.ClassSend, canon, in.GateToken, in.ApprovalContext); err != nil {
@@ -319,6 +319,7 @@ func Handler(d *Deps) http.Handler {
 			}
 			return errResult(fmt.Errorf("method %s is classified but not wired in this build", in.Method))
 		})
+	}
 
 	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv },
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})

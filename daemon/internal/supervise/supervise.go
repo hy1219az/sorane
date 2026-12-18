@@ -21,6 +21,8 @@ const (
 	ReasonReadError   = "read_error"   // stream read failed (kind in detail)
 	ReasonInitFailure = "init_failure" // connection setup failed (stage in detail)
 	ReasonSupervisor  = "supervisor"   // intentional close by supervision (e.g. token rotation)
+	ReasonWatchdog    = "watchdog"     // S3: silence beyond threshold (kind in detail)
+	ReasonAuthFailure = "auth_failure" // S2: 401/403 at establishment; budget in detail
 )
 
 // Event is one S1 lifecycle record.

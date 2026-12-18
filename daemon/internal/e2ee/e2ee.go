@@ -7,15 +7,18 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"strings"
 
 	"golang.org/x/crypto/curve25519"
+	"golang.org/x/crypto/hkdf"
 
 	gen "linedaemon/gen/linedaemon/thrift/line"
 	"linedaemon/internal/profile"
@@ -346,6 +349,79 @@ func (ks *KeySource) decryptLocation(ctx context.Context, msg *gen.Message) (*ge
 		loc.Longitude = f
 	}
 	return loc, nil
+}
+
+// DecryptDataMessage decrypts an E2EE media (data) message and
+// returns the full plaintext map, which for media messages carries
+// keyMaterial (base64) and fileName. It mirrors linejs
+// decryptE2EEDataMessage: the same key selection as text messages,
+// with the message's own content type fed to the V2 derivation.
+func (ks *KeySource) DecryptDataMessage(ctx context.Context, msg *gen.Message) (map[string]any, error) {
+	if len(msg.Chunks) == 0 {
+		return nil, fmt.Errorf("no chunks")
+	}
+	priv, pub, isGroup, err := ks.keyMaterial(ctx, msg)
+	if err != nil {
+		return nil, err
+	}
+	version := "2"
+	if msg.ContentMetadata != nil {
+		if v := msg.ContentMetadata["e2eeVersion"]; v != "" {
+			version = v
+		}
+	}
+	if version == "2" {
+		return decryptV2(msg.To, msg.From, msg.Chunks, priv, pub, 2,
+			int32(msg.ContentType), isGroup)
+	}
+	return decryptV1(msg.Chunks, priv, pub, isGroup)
+}
+
+// DecryptMediaData decrypts an E2EE media body with the key
+// material from DecryptDataMessage (linejs decryptByKeyMaterial):
+// HKDF-SHA256 (info "FileEncryption", 76 bytes) splits into an
+// AES-256-CTR key, an HMAC key, and the CTR nonce; the last 32
+// bytes of the body are the HMAC tag, checked over the whole
+// ciphertext and over the per-128KiB chunk digests (video form).
+func DecryptMediaData(raw []byte, keyMaterialB64 string) ([]byte, error) {
+	km, err := base64.StdEncoding.DecodeString(keyMaterialB64)
+	if err != nil {
+		return nil, fmt.Errorf("key material: %w", err)
+	}
+	derived := make([]byte, 76)
+	rd := hkdf.New(sha256.New, km, nil, []byte("FileEncryption"))
+	if _, err := io.ReadFull(rd, derived); err != nil {
+		return nil, err
+	}
+	encKey, macKey := derived[:32], derived[32:64]
+	nonce := append(append([]byte{}, derived[64:76]...), 0, 0, 0, 0)
+	if len(raw) < 32 {
+		return nil, fmt.Errorf("media body too short: %d", len(raw))
+	}
+	encData, sign := raw[:len(raw)-32], raw[len(raw)-32:]
+	mac := hmac.New(sha256.New, macKey)
+	mac.Write(encData)
+	if !hmac.Equal(sign, mac.Sum(nil)) {
+		mac2 := hmac.New(sha256.New, macKey)
+		for at := 0; at < len(encData); at += 128 * 1024 {
+			end := at + 128*1024
+			if end > len(encData) {
+				end = len(encData)
+			}
+			d := sha256.Sum256(encData[at:end])
+			mac2.Write(d[:])
+		}
+		if !hmac.Equal(sign, mac2.Sum(nil)) {
+			return nil, fmt.Errorf("media HMAC verification failed")
+		}
+	}
+	block, err := aes.NewCipher(encKey)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(encData))
+	cipher.NewCTR(block, nonce).XORKeyStream(out, encData)
+	return out, nil
 }
 
 // --- crypto primitives (ports of linejs base/e2ee) ---

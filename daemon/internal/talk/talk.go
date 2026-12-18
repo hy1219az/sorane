@@ -14,6 +14,7 @@ import (
 )
 
 const TalkPath = "/S4"
+const SyncPath = "/SYNC4"
 const RelationPath = "/RE4"
 const SettingsPath = "/US4"
 
@@ -22,6 +23,32 @@ type Client struct {
 	Sess *session.Session
 
 	seqMu sync.Mutex
+
+	// S6: per-method RPC counters (design §7.6 — the read-class
+	// counts, sendChatChecked above all, are the mechanical
+	// evidence for the personal account's no-read guard).
+	rpcMu     sync.Mutex
+	rpcCounts map[string]int64
+}
+
+// RPCCounts returns a snapshot of the per-method RPC counts.
+func (c *Client) RPCCounts() map[string]int64 {
+	c.rpcMu.Lock()
+	defer c.rpcMu.Unlock()
+	out := make(map[string]int64, len(c.rpcCounts))
+	for k, v := range c.rpcCounts {
+		out[k] = v
+	}
+	return out
+}
+
+func (c *Client) countRPC(method string) {
+	c.rpcMu.Lock()
+	defer c.rpcMu.Unlock()
+	if c.rpcCounts == nil {
+		c.rpcCounts = map[string]int64{}
+	}
+	c.rpcCounts[method]++
 }
 
 // NextReqSeq returns the current per-service request sequence and
@@ -59,6 +86,7 @@ func extractTalkException(result thrift.TStruct) *gen.TalkException {
 // Call runs one RPC and converts a TalkException into an error,
 // refreshing the token once when the server demands it.
 func (c *Client) Call(ctx context.Context, path, method string, args, result thrift.TStruct) error {
+	c.countRPC(method)
 	if err := c.Sess.Call(ctx, path, method, args, result); err != nil {
 		return err
 	}
@@ -195,7 +223,8 @@ func (c *Client) Sync(ctx context.Context, req *gen.SyncRequest) (*gen.Pb1X7, er
 	args := gen.NewSyncArgs()
 	args.Request = req
 	res := gen.NewSyncResult()
-	if err := c.Call(ctx, TalkPath, "sync", args, res); err != nil {
+	path := SyncPath
+	if err := c.Call(ctx, path, "sync", args, res); err != nil {
 		return nil, err
 	}
 	return res.Success, nil

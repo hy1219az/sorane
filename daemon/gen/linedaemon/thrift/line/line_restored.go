@@ -11628,6 +11628,7 @@ func (p *Contact) Write(oprot thrift.TProtocol) (err error) {
 			fieldId = 21
 			goto WriteFieldError
 		}
+
 		if err = p.writeField22(oprot); err != nil {
 			fieldId = 22
 			goto WriteFieldError
@@ -22938,6 +22939,7 @@ func (p *LN0C11274d) Write(oprot thrift.TProtocol) (err error) {
 			fieldId = 21
 			goto WriteFieldError
 		}
+
 		if err = p.writeField22(oprot); err != nil {
 			fieldId = 22
 			goto WriteFieldError
@@ -28380,10 +28382,13 @@ func (p *Message) Write(oprot thrift.TProtocol) (err error) {
 			fieldId = 20
 			goto WriteFieldError
 		}
-		if err = p.writeField21(oprot); err != nil {
-			fieldId = 21
-			goto WriteFieldError
+		if p.RelatedMessageId != "" {
+			if err = p.writeField21(oprot); err != nil {
+				fieldId = 21
+				goto WriteFieldError
+			}
 		}
+
 		if err = p.writeField22(oprot); err != nil {
 			fieldId = 22
 			goto WriteFieldError
@@ -33529,6 +33534,7 @@ func (p *Profile) Write(oprot thrift.TProtocol) (err error) {
 			fieldId = 21
 			goto WriteFieldError
 		}
+
 		if err = p.writeField22(oprot); err != nil {
 			fieldId = 22
 			goto WriteFieldError
@@ -40612,6 +40618,7 @@ func (p *Settings) Write(oprot thrift.TProtocol) (err error) {
 			fieldId = 21
 			goto WriteFieldError
 		}
+
 		if err = p.writeField22(oprot); err != nil {
 			fieldId = 22
 			goto WriteFieldError
@@ -43973,13 +43980,23 @@ func (p *SyncRequest) Write(oprot thrift.TProtocol) (err error) {
 			fieldId = 4
 			goto WriteFieldError
 		}
-		if err = p.writeField5(oprot); err != nil {
-			fieldId = 5
-			goto WriteFieldError
+		// Fields 5 and 6 are optional in the reference clients:
+		// linejs and CHRLINE omit them entirely when unset. The
+		// server treats a present zero fullSyncRequestReason (and
+		// a present empty lastPartialFullSyncs map) as a full-sync
+		// negotiation request and never returns operations, so
+		// they must be left off the wire unless actually set.
+		if p.FullSyncRequestReason != Pb1J4_OTHER {
+			if err = p.writeField5(oprot); err != nil {
+				fieldId = 5
+				goto WriteFieldError
+			}
 		}
-		if err = p.writeField6(oprot); err != nil {
-			fieldId = 6
-			goto WriteFieldError
+		if len(p.LastPartialFullSyncs) != 0 {
+			if err = p.writeField6(oprot); err != nil {
+				fieldId = 6
+				goto WriteFieldError
+			}
 		}
 	}
 	if err = oprot.WriteFieldStop(); err != nil {
